@@ -857,7 +857,7 @@ elif page == "💬 Ask Your Financials":
     if q:
         with st.chat_message("user"):
             st.markdown(q)
-        ctx = cache("chat_ctx", lambda: ai_mod.build_context(d, "M"))
+        ctx = ai_mod.build_context(d, q)
         findings = ""
         if d.get("gl") is not None:
             ds = get_dups()
