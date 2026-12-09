@@ -27,7 +27,7 @@ pio.templates["finsight"] = go.layout.Template(layout=dict(
     xaxis=dict(gridcolor="#eef1f5", linecolor="#d0d7e2"), yaxis=dict(gridcolor="#eef1f5", linecolor="#d0d7e2")))
 pio.templates.default = "plotly_white+finsight"
 COMPANY_DEFAULT = "Shakti Precision Components Pvt Ltd"
-AI_CALLS_PER_SESSION = int(os.environ.get("AI_CALLS_PER_SESSION", 40))  # protects the free Gemini quota
+AI_CALLS_PER_SESSION = int(os.environ.get("AI_CALLS_PER_SESSION", 25))  # protects the free Gemini quota
 
 st.markdown("""
 <style>
@@ -233,7 +233,7 @@ with st.sidebar:
             st.session_state["_models"] = models
         if models:
             order = ai_mod.pick_models(models, secret("GEMINI_MODEL"))
-            text_models = order + [m for m in models if m not in order and ai_mod.is_text_model(m)]
+            text_models = order or [m for m in models if ai_mod.is_text_model(m)]
             cur = st.session_state.get("model")
             if counter.get("switched_to") in text_models:  # an earlier call fell back to a working model
                 cur = counter.pop("switched_to")
@@ -241,10 +241,12 @@ with st.sidebar:
             if cur not in text_models:
                 cur = order[0]
             st.session_state["model"] = st.selectbox("Model", text_models, index=text_models.index(cur), key="model_box",
-                                                     help="Chosen automatically (stable text models only). If a call "
-                                                          "fails, the app retries with the next model.")
+                                                     help="Only models with a free allowance are listed. Commentary uses "
+                                                          "the selected model; chat uses Flash-Lite. If a call fails, "
+                                                          "the app retries with the next free model.")
             gem.model = st.session_state["model"]
             gem.fallbacks = order
+            gem.chat_models = ai_mod.pick_chat_models(models)
             st.success(f"Gemini connected · {gem.calls_left} AI calls left this session", icon="🟢")
         else:
             st.warning(f"Key not accepted: {gem.error or 'no models returned'}", icon="🟠")
@@ -839,7 +841,8 @@ elif page == "💬 Ask Your Financials":
     need_data()
     st.title("Ask Your Financials")
     st.caption("Ask in plain English. Gemini answers only from your loaded figures (P&L by account and month, "
-               "top parties, audit findings). Numbers are not invented - if data is missing it will say so.")
+               "top parties, audit findings). Numbers are not invented - if data is missing it will say so."
+               + (f" Chat uses {gem.chat_models[0]} (separate free allowance from commentary)." if gem.online and getattr(gem, 'chat_models', None) else ""))
     if not gem.online:
         st.warning("Add your Gemini API key in the sidebar to use chat.")
     ex = ["Why did repairs go up in March 2026?", "Top 5 vendors by spend in FY 2025-26",
