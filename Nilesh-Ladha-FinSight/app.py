@@ -670,8 +670,9 @@ elif page == "📉 Trends & Forecast":
         fig.add_scatter(x=x, y=L(pd.Series(fc.attrs["fitted"])), name="Model fit", line=dict(color=GREY, dash="dot"))
     fig.add_scatter(x=[x[-1]] + xf, y=[L(s.iloc[-1])] + list(L(fc.forecast)), name="Forecast",
                     line=dict(color=AMBER, width=3, dash="dash"))
-    fig.update_layout(title=f"{acc} - actual & forecast (₹ lakh)", height=400, margin=dict(t=50, b=10),
-                      legend=dict(orientation="h", y=1.12))
+    fig.update_layout(title=f"{acc} - actual & forecast (₹ lakh)", height=420, margin=dict(t=90, b=10),
+                      legend=dict(orientation="h", y=1.02, yanchor="bottom", x=1, xanchor="right"))
+    fig.update_xaxes(categoryorder="array", categoryarray=x + xf)  # keep months in time order (forecast after actuals)
     st.plotly_chart(fig, width="stretch")
     bt = trends.backtest(s, 3)
     c1, c2, c3, c4 = st.columns(4)
