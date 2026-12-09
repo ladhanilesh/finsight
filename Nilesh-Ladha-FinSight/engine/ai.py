@@ -82,17 +82,33 @@ class Gemini:
     def calls_left(self):
         return max(0, self.counter["limit"] - self.counter["used"])
 
-    def ask(self, prompt, system=SYSTEM, temperature=0.2):
+    @staticmethod
+    def _retry_seconds(msg):
+        """Google's 429 responses say how long to wait, e.g. "retryDelay': '17s'" or "retry in 17.2s"."""
+        m = re.search(r"retry(?:Delay)?['\"]?\s*[:=]?\s*['\"]?(?:in\s*)?(\d+(?:\.\d+)?)\s*s", msg, re.I)
+        return float(m.group(1)) if m else None
+
+    def ask(self, prompt, system=SYSTEM, temperature=0.2, max_wait=20):
+        """
+        Call Gemini politely:
+          - busy / quota (429): wait the delay Google asks for (max `max_wait` s) and retry the same model once,
+            then try ONE other model; never fire a burst of requests.
+          - model unavailable (404 / 403 / not supported): move to the next stable model.
+        """
         if not self.online:
             return None
         if self.calls_left <= 0:
             self.error = "AI call limit for this session reached - using offline template."
             return None
         self.counter["used"] += 1
+        import time
         from google.genai import types
-        tried = []
-        for model in [self.model] + [m for m in self.fallbacks if m != self.model][:3]:
-            tried.append(model)
+        queue = [self.model] + [m for m in self.fallbacks if m != self.model]
+        attempts, waited, busy_hits, last = 0, False, 0, ""
+        i = 0
+        while i < len(queue) and attempts < 4:
+            model = queue[i]
+            attempts += 1
             try:
                 resp = self.client.models.generate_content(
                     model=model, contents=prompt,
@@ -103,8 +119,23 @@ class Gemini:
                     self.model = model
                 return text
             except Exception as e:
-                self.error = f"{model}: {str(e)[:160]}"
-        self.error = f"All models failed ({', '.join(tried)}). Last error - {self.error}"
+                last = str(e)
+                busy = "429" in last or "RESOURCE_EXHAUSTED" in last or "quota" in last.lower()
+                if busy:
+                    busy_hits += 1
+                    delay = self._retry_seconds(last)
+                    if not waited and (delay is None or delay <= max_wait):
+                        time.sleep(min(delay if delay is not None else 8, max_wait))
+                        waited = True
+                        continue            # retry the same model once after waiting
+                    if busy_hits >= 3:
+                        break               # still busy - stop instead of hammering the API
+                i += 1                      # unavailable or still busy - try the next model
+        if busy_hits:
+            self.error = ("the free Gemini quota is busy (too many requests this minute or today). "
+                          "Please wait a minute and try again")
+        else:
+            self.error = f"Gemini error: {last[:150]}"
         return None
 
 
@@ -289,6 +320,6 @@ def chat(ai, question, context, history=None, extra_findings=""):
               "table. If the question cannot be answered from this data, say exactly what is missing.")
     txt = ai.ask(prompt, temperature=0.1)
     if not txt:
-        return (f"The AI service is not available right now ({ai.error or 'no response'}). "
-                "All figures are still available on the Dashboard and Variance pages; please try again in a minute."), "Offline"
+        return (f"⏳ The AI is not available right now - {ai.error or 'no response'}. "
+                "All figures are still available on the Dashboard and Variance pages."), "Offline"
     return txt, "Gemini"
