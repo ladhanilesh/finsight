@@ -14,32 +14,54 @@ import pandas as pd
 from . import loader
 
 DEFAULT_MODEL = "gemini-4-hydrogen"
-# Preferred text models, best first. The app picks the first one the key can use and, if a call fails
-# (model withdrawn, not on the free tier, quota exhausted), automatically retries with the next one.
-PREFERRED_MODELS = ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-2.5-flash", "gemini-flash-latest",
-                    "gemini-4-neon", "gemini-2.5-pro"]
-NOT_TEXT = ("image", "tts", "audio", "live", "omni", "banana", "embedding", "preview", "cyber", "robotics")
+# Models with a FREE allowance on the Gemini API free tier (checked in AI Studio > Rate Limit, Dec 2026).
+# Models showing 0/0 there (Gemini 4 Neon/Carbon/Argon, 3.1 Pro, 2.x Flash, 2.5 Flash/Pro) are never used.
+# Commentary & audit notes: best quality first (20 requests/day each), then the high-volume Flash-Lite models.
+PREFERRED_MODELS = ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3-flash",
+                    "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
+# Chat sends more data and is used most, so it goes to Flash-Lite (15/min, 500/day each on the free tier),
+# which also keeps the small Hydrogen allowance for commentary.
+CHAT_PREFERRED = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
+NOT_TEXT = ("image", "tts", "audio", "live", "omni", "banana", "embedding", "preview", "cyber", "robotics",
+            "transcribe", "translate")
+
+SYSTEM = ("You are a senior Chartered Accountant (India) assisting with month-end close, MIS reporting and "
+          "internal audit. Be precise, factual and concise. Use Indian number formats (lakh/crore, Rs). "
+          "Never invent numbers: use only the figures provided. If data is insufficient, say so.")
 
 
 def is_text_model(name):
     return "gemini" in name and not any(t in name for t in NOT_TEXT)
 
 
+def _resolve(name, available):
+    """Exact model id, or the closest available id that starts with it (e.g. a dated version)."""
+    if name in available:
+        return name
+    cands = sorted([m for m in available if m.startswith(name) and is_text_model(m)], reverse=True)
+    return cands[0] if cands else None
+
+
 def pick_models(available, override=None):
-    """Ordered list of models to use: optional override, then preferred list, then other stable text models."""
+    """Ordered list of FREE models to use: optional override first, then the preferred list.
+    Unknown or paid-only models are not used as fallbacks."""
     order = []
     for m in ([override] if override else []) + PREFERRED_MODELS:
-        if m and m in available and m not in order:
-            order.append(m)
-    others = sorted([m for m in available if is_text_model(m) and m not in order and "flash" in m], reverse=True)
-    order += others
-    if not order:
-        order = [m for m in available if is_text_model(m)] or list(available)
+        r = _resolve(m, available) if m else None
+        if r and r not in order:
+            order.append(r)
+    if not order:  # list names changed - fall back to any lightweight flash text model
+        order = sorted([m for m in available if is_text_model(m) and "flash" in m], reverse=True)[:3]
     return order
 
-SYSTEM = ("You are a senior Chartered Accountant (India) assisting with month-end close, MIS reporting and "
-          "internal audit. Be precise, factual and concise. Use Indian number formats (lakh/crore, Rs). "
-          "Never invent numbers: use only the figures provided. If data is insufficient, say so.")
+
+def pick_chat_models(available):
+    out = []
+    for m in CHAT_PREFERRED:
+        r = _resolve(m, available)
+        if r and r not in out:
+            out.append(r)
+    return out
 
 
 class Gemini:
@@ -51,6 +73,8 @@ class Gemini:
         self.api_key = (api_key or "").strip()
         self.model = model or DEFAULT_MODEL
         self.fallbacks = []
+        self.chat_models = []
+        self.last_detail = ""
         self.client = None
         self.error = None
         if self.api_key:
@@ -88,12 +112,26 @@ class Gemini:
         m = re.search(r"retry(?:Delay)?['\"]?\s*[:=]?\s*['\"]?(?:in\s*)?(\d+(?:\.\d+)?)\s*s", msg, re.I)
         return float(m.group(1)) if m else None
 
-    def ask(self, prompt, system=SYSTEM, temperature=0.2, max_wait=20):
+    @staticmethod
+    def _quota_detail(msg):
+        """Pull the useful part out of Google's 429 text: which limit, its value and the model."""
+        metric = re.search(r"metric:\s*([\w./_-]+)", msg)
+        limit = re.search(r"limit:\s*(\d+)", msg)
+        model = re.search(r"model:\s*([\w.-]+)", msg)
+        if not (metric or limit):
+            return ""
+        name = metric.group(1).split("/")[-1] if metric else "quota"
+        mdl = model.group(1).rstrip(".") if model else ""
+        return f"Google limit '{name}'" + (f" = {limit.group(1)}" if limit else "") + (f" for {mdl}" if mdl else "")
+
+    def ask(self, prompt, system=SYSTEM, temperature=0.2, max_wait=20, prefer=None):
         """
         Call Gemini politely:
-          - busy / quota (429): wait the delay Google asks for (max `max_wait` s) and retry the same model once,
-            then try ONE other model; never fire a burst of requests.
+          - busy / per-minute quota (429): wait the delay Google asks for (max `max_wait` s), retry the same
+            model once, then try ONE other model; never fire a burst of requests.
+          - daily quota reached: do not retry that model at all.
           - model unavailable (404 / 403 / not supported): move to the next stable model.
+        prefer: models to try first for this call only (e.g. Flash-Lite for chat).
         """
         if not self.online:
             return None
@@ -103,10 +141,15 @@ class Gemini:
         self.counter["used"] += 1
         import time
         from google.genai import types
-        queue = [self.model] + [m for m in self.fallbacks if m != self.model]
+        first = [m for m in (prefer or []) if m]
+        queue = []
+        for m in first + [self.model] + list(self.fallbacks):
+            if m and m not in queue:
+                queue.append(m)
         attempts, waited, busy_hits, last = 0, False, 0, ""
+        self.last_detail = ""
         i = 0
-        while i < len(queue) and attempts < 4:
+        while i < len(queue) and attempts < 3:
             model = queue[i]
             attempts += 1
             try:
@@ -114,7 +157,7 @@ class Gemini:
                     model=model, contents=prompt,
                     config=types.GenerateContentConfig(system_instruction=system, temperature=temperature))
                 text = (resp.text or "").strip()
-                if model != self.model:
+                if not prefer and model != self.model:
                     self.counter["switched_to"] = model   # remembered for the rest of the session
                     self.model = model
                 return text
@@ -123,17 +166,19 @@ class Gemini:
                 busy = "429" in last or "RESOURCE_EXHAUSTED" in last or "quota" in last.lower()
                 if busy:
                     busy_hits += 1
+                    self.last_detail = self._quota_detail(last) or self.last_detail
+                    daily = bool(re.search(r"per_?day|PerDay|daily", last, re.I))
                     delay = self._retry_seconds(last)
-                    if not waited and (delay is None or delay <= max_wait):
+                    if not daily and not waited and (delay is None or delay <= max_wait):
                         time.sleep(min(delay if delay is not None else 8, max_wait))
                         waited = True
-                        continue            # retry the same model once after waiting
+                        continue            # per-minute limit: retry the same model once after waiting
                     if busy_hits >= 3:
-                        break               # still busy - stop instead of hammering the API
-                i += 1                      # unavailable or still busy - try the next model
+                        break               # still busy - stop instead of using more quota
+                i += 1                      # unavailable, daily limit or still busy - next model
         if busy_hits:
-            self.error = ("the free Gemini quota is busy (too many requests this minute or today). "
-                          "Please wait a minute and try again")
+            self.error = ("the free Gemini quota is used up for now (too many requests this minute or today). "
+                          "Please try again later" + (f" [{self.last_detail}]" if self.last_detail else ""))
         else:
             self.error = f"Gemini error: {last[:150]}"
         return None
@@ -364,7 +409,7 @@ def chat(ai, question, context, history=None, extra_findings=""):
               f"CONVERSATION SO FAR:\n{hist}\nUSER QUESTION: {question}\n\n"
               "Answer using only the data above. Show key numbers (Rs lakh) and, where helpful, a small markdown "
               "table. If the question cannot be answered from this data, say exactly what is missing.")
-    txt = ai.ask(prompt, temperature=0.1)
+    txt = ai.ask(prompt, temperature=0.1, prefer=getattr(ai, "chat_models", None))
     if not txt:
         return (f"⏳ The AI is not available right now - {ai.error or 'no response'}. "
                 "All figures are still available on the Dashboard and Variance pages."), "Offline"
