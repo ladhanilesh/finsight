@@ -13,7 +13,29 @@ import pandas as pd
 
 from . import loader
 
-DEFAULT_MODEL = "gemini-flash-latest"
+DEFAULT_MODEL = "gemini-4-hydrogen"
+# Preferred text models, best first. The app picks the first one the key can use and, if a call fails
+# (model withdrawn, not on the free tier, quota exhausted), automatically retries with the next one.
+PREFERRED_MODELS = ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-2.5-flash", "gemini-flash-latest",
+                    "gemini-4-neon", "gemini-2.5-pro"]
+NOT_TEXT = ("image", "tts", "audio", "live", "omni", "banana", "embedding", "preview", "cyber", "robotics")
+
+
+def is_text_model(name):
+    return "gemini" in name and not any(t in name for t in NOT_TEXT)
+
+
+def pick_models(available, override=None):
+    """Ordered list of models to use: optional override, then preferred list, then other stable text models."""
+    order = []
+    for m in ([override] if override else []) + PREFERRED_MODELS:
+        if m and m in available and m not in order:
+            order.append(m)
+    others = sorted([m for m in available if is_text_model(m) and m not in order and "flash" in m], reverse=True)
+    order += others
+    if not order:
+        order = [m for m in available if is_text_model(m)] or list(available)
+    return order
 
 SYSTEM = ("You are a senior Chartered Accountant (India) assisting with month-end close, MIS reporting and "
           "internal audit. Be precise, factual and concise. Use Indian number formats (lakh/crore, Rs). "
@@ -28,6 +50,7 @@ class Gemini:
         self.counter = counter if counter is not None else {"used": 0, "limit": 10**9}
         self.api_key = (api_key or "").strip()
         self.model = model or DEFAULT_MODEL
+        self.fallbacks = []
         self.client = None
         self.error = None
         if self.api_key:
@@ -66,15 +89,23 @@ class Gemini:
             self.error = "AI call limit for this session reached - using offline template."
             return None
         self.counter["used"] += 1
-        try:
-            from google.genai import types
-            resp = self.client.models.generate_content(
-                model=self.model, contents=prompt,
-                config=types.GenerateContentConfig(system_instruction=system, temperature=temperature))
-            return (resp.text or "").strip()
-        except Exception as e:
-            self.error = str(e)
-            return None
+        from google.genai import types
+        tried = []
+        for model in [self.model] + [m for m in self.fallbacks if m != self.model][:3]:
+            tried.append(model)
+            try:
+                resp = self.client.models.generate_content(
+                    model=model, contents=prompt,
+                    config=types.GenerateContentConfig(system_instruction=system, temperature=temperature))
+                text = (resp.text or "").strip()
+                if model != self.model:
+                    self.counter["switched_to"] = model   # remembered for the rest of the session
+                    self.model = model
+                return text
+            except Exception as e:
+                self.error = f"{model}: {str(e)[:160]}"
+        self.error = f"All models failed ({', '.join(tried)}). Last error - {self.error}"
+        return None
 
 
 # ---------------------------------------------------------------------------- account mapping
