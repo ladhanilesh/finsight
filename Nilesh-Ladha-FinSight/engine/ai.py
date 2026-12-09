@@ -288,22 +288,67 @@ def executive_summary(ai, company, period_label, kpis, flags_df, audit_counts):
 
 
 # ---------------------------------------------------------------------------- chat
-def build_context(d, freq="M", top_parties=40):
-    m = loader.pl_matrix(d, level="account", freq=freq)
-    m.columns = [str(c) for c in m.columns]
-    acc = (m / 1e5).round(2).reset_index().drop(columns=["nature"])
-    heads = (loader.pl_summary(d, freq=freq))
-    heads.columns = [str(c) for c in heads.columns]
-    ctx = ["P&L SUMMARY (Rs lakh; margin rows in %):", (heads.iloc[:13] / 1e5).round(2).to_csv(),
-           heads.iloc[13:].round(1).to_csv(),
-           "ACCOUNT-WISE P&L (Rs lakh):", acc.to_csv(index=False)]
+STOPWORDS = {"the", "and", "for", "why", "did", "what", "which", "how", "was", "were", "with", "from", "this",
+             "that", "year", "month", "march", "april", "may", "june", "july", "august", "september", "october",
+             "november", "december", "january", "february", "compare", "top", "spend", "vendors", "vendor",
+             "expenses", "expense", "grew", "faster", "than", "revenue", "show", "give", "list", "total", "over",
+             "last", "into", "about", "between", "change", "changes", "costs", "cost", "account", "accounts"}
+
+
+def _fy(p):
+    return f"FY{str(p.year)[-2:] if p.month < 4 else str(p.year + 1)[-2:]}"
+
+
+def build_context(d, question="", detail_months=6, top_parties=20):
+    """
+    Compact data pack for the chat - sized to stay well inside the free per-minute token allowance:
+      - head-level P&L by quarter + key ratios
+      - every account: FY totals and the latest months
+      - full monthly series ONLY for accounts the question mentions (e.g. 'repairs')
+      - top parties by FY spend, and party detail for the accounts the question mentions
+    """
+    L = lambda x: (x / 1e5).round(1)
+    ctx = []
+    hq = loader.pl_summary(d, freq="Q")
+    hq.columns = [str(c) for c in hq.columns]
+    ctx += ["NOTE: Indian financial year. FY26 = Apr-2025 to Mar-2026 (also written FY 2025-26); FY25 = Apr-2024 to "
+            "Mar-2025. Q1 = Apr-Jun, Q4 = Jan-Mar. Amounts in Rs lakh unless stated.",
+            "P&L BY QUARTER (Rs lakh; % rows are percentages):",
+            pd.concat([L(hq.iloc[:13]), hq.iloc[13:].round(1)]).to_csv()]
+    m = loader.pl_matrix(d, level="account", freq="M")
+    months = list(m.columns)
+    fys = sorted({_fy(p) for p in months})
+    acc = pd.DataFrame(index=m.index)
+    for fy in fys:
+        cols = [p for p in months if _fy(p) == fy]
+        acc[f"{fy} ({len(cols)}m)"] = m[cols].sum(axis=1)
+    for p in months[-detail_months:]:
+        acc[p.strftime("%b-%y")] = m[p]
+    acc = L(acc).reset_index()[["account_name", "reporting_head"] + list(acc.columns)]
+    ctx += [f"ACCOUNTS: FY TOTALS AND LAST {detail_months} MONTHS (Rs lakh):", acc.to_csv(index=False)]
+
+    words = [w for w in re.findall(r"[a-z]{4,}", (question or "").lower()) if w not in STOPWORDS]
+    names = m.index.get_level_values(1)
+    hit = [n for n in names if any(w in n.lower() or n.lower().startswith(w[:5]) for w in words)][:4]
+    for n in hit:
+        s = L(m[names == n].iloc[0])
+        s.index = [p.strftime("%b-%y") for p in s.index]
+        ctx += [f"MONTHLY SERIES - {n} (Rs lakh):", s.to_frame("amount").T.to_csv(index=False)]
+
     if d.get("gl") is not None:
-        gl = d["gl"]
-        ps = gl.assign(m=gl["month"].astype(str)).pivot_table(index=["party", "account_name"], columns="m",
-                                                             values="amount", aggfunc="sum", fill_value=0)
-        ps["total"] = ps.sum(axis=1)
-        ps = (ps.sort_values("total", ascending=False).head(top_parties) / 1e5).round(2)
-        ctx += ["TOP PARTIES BY ACCOUNT, MONTHLY (Rs lakh):", ps.to_csv()]
+        gl = d["gl"].assign(fy=d["gl"]["month"].map(_fy))
+        tp = gl.pivot_table(index=["party", "account_name"], columns="fy", values="amount", aggfunc="sum", fill_value=0)
+        tp = L(tp.loc[tp.sum(axis=1).sort_values(ascending=False).index[:top_parties]])
+        ctx += [f"TOP {top_parties} PARTIES BY SPEND/SALES, FY TOTALS (Rs lakh):", tp.to_csv()]
+        for n in hit:
+            g = gl[gl.account_name == n]
+            last = sorted(g.month.unique())[-3:]
+            pp = g[g.month.isin(last)].pivot_table(index="party", columns="month", values="amount", aggfunc="sum",
+                                                    fill_value=0)
+            pp.columns = [p.strftime("%b-%y") for p in pp.columns]
+            big = g[g.month == last[-1]].nlargest(3, "amount")[["date", "party", "narration", "amount"]]
+            ctx += [f"{n} - PARTIES, LAST 3 MONTHS (Rs lakh):", L(pp).to_csv(),
+                    f"{n} - LARGEST ENTRIES {last[-1].strftime('%b-%y')} (Rs):", big.to_csv(index=False)]
     return "\n".join(ctx)
 
 
@@ -312,8 +357,9 @@ def chat(ai, question, context, history=None, extra_findings=""):
         return ("Chat needs a Gemini API key (add it in the sidebar). Offline, use the Dashboard and Variance "
                 "pages for the same figures."), "Offline"
     hist = ""
-    for h in (history or [])[-6:]:
-        hist += f"{h['role'].upper()}: {h['content']}\n"
+    for h in (history or [])[-4:]:
+        content = h["content"] if len(h["content"]) <= 500 else h["content"][:500] + " ..."
+        hist += f"{h['role'].upper()}: {content}\n"
     prompt = (f"DATA (the only source of truth):\n{context}\n\nAUDIT FINDINGS:\n{extra_findings}\n\n"
               f"CONVERSATION SO FAR:\n{hist}\nUSER QUESTION: {question}\n\n"
               "Answer using only the data above. Show key numbers (Rs lakh) and, where helpful, a small markdown "
