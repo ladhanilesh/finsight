@@ -241,6 +241,23 @@ def suggest_mapping(ai, unmapped_df, coa):
 
 
 # ---------------------------------------------------------------------------- variance commentary
+def _pct(x, signed=True):
+    try:
+        x = float(x)
+    except (TypeError, ValueError):
+        return "n/a"
+    if x != x or x in (float("inf"), float("-inf")):
+        return "n/a"
+    return f"{x:+.1f}%" if signed else f"{x:.1f}%"
+
+
+def _move_phrase(row):
+    """How far the account is from its expectation, in words that also work for a brand-new account."""
+    if _pct(row["vs_expected_pct"]) == "n/a":
+        return "a new account with no comparable history (expected value nil)"
+    return (f"{_pct(row['vs_expected_pct'])} vs expected, outside its normal range of "
+            f"+/-{_pct(row['normal_band_pct'], False)}")
+
 def _driver_text(drv):
     if not drv:
         return "No transaction detail available."
@@ -264,7 +281,7 @@ def _driver_text(drv):
 def variance_commentary(ai, row, drv, period_label):
     facts = (f"Account: {row['account_name']} ({row['reporting_head']}), period {period_label}\n"
              f"Actual Rs {loader.fmt_inr(row['actual'])}; expected (history-based) Rs {loader.fmt_inr(row['expected'])}; "
-             f"deviation {row['vs_expected_pct']:.1f}% vs a normal band of +/-{row['normal_band_pct']:.1f}% (z = {row['z_score']:.1f}); "
+             f"position: {_move_phrase(row)}; "
              f"previous period Rs {loader.fmt_inr(row['previous'])}; same period last year Rs {loader.fmt_inr(row['same_period_ly'])}; "
              f"budget Rs {loader.fmt_inr(row['budget'])}. Status {row['status']}, {row['direction']}.\n"
              + _driver_text(drv))
@@ -275,8 +292,12 @@ def variance_commentary(ai, row, drv, period_label):
         if txt:
             return txt, "Gemini"
     # offline template
-    s = (f"{row['account_name']} is Rs {loader.fmt_inr(row['actual'])} against an expected Rs {loader.fmt_inr(row['expected'])} "
-         f"({row['vs_expected_pct']:+.1f}%), outside its normal range of +/-{row['normal_band_pct']:.1f}%.")
+    if _pct(row["vs_expected_pct"]) == "n/a":
+        s = (f"{row['account_name']} is Rs {loader.fmt_inr(row['actual'])} this period and has no comparable history: "
+             "it is a new account or has not been used before.")
+    else:
+        s = (f"{row['account_name']} is Rs {loader.fmt_inr(row['actual'])} against an expected Rs {loader.fmt_inr(row['expected'])} "
+             f"({_pct(row['vs_expected_pct'])}), outside its normal range of +/-{_pct(row['normal_band_pct'], False)}.")
     if drv and len(drv["party_change"]):
         top = drv["party_change"].iloc[0]
         s += f" The main driver is {top['party']} (change of Rs {loader.fmt_inr(top['change'])})."
@@ -310,7 +331,9 @@ def audit_observation(ai, finding_type, details):
 
 # ---------------------------------------------------------------------------- executive summary
 def executive_summary(ai, company, period_label, kpis, flags_df, audit_counts):
-    flag_txt = "\n".join(f"- {r.account_name}: {r.status}, {r.vs_expected_pct:+.1f}% vs expected, {r.direction}"
+    flag_txt = "\n".join(f"- {r.account_name}: {r.status}, "
+                         + ("new account, no comparable history" if _pct(r.vs_expected_pct) == "n/a"
+                            else f"{_pct(r.vs_expected_pct)} vs expected") + f", {r.direction}"
                          for r in flags_df.head(8).itertuples()) or "- none"
     facts = (f"Company: {company}. Period: {period_label}.\nKPIs: {json.dumps(kpis)}\n"
              f"Flagged variances:\n{flag_txt}\nAudit analytics: {json.dumps(audit_counts)}")

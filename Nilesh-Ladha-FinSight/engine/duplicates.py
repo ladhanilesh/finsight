@@ -1,5 +1,7 @@
 """Exact and fuzzy duplicate payment detection."""
 import re
+
+import numpy as np
 import pandas as pd
 from rapidfuzz import fuzz
 
@@ -26,34 +28,57 @@ def exact(gl):
     return d
 
 
+def inv_digits(s):
+    d = re.sub(r"\D", "", str(s)).lstrip("0")
+    return d if len(d) >= 3 else ""
+
+
 def fuzzy(gl, name_threshold=80, inv_threshold=90, amount_tol_pct=0.5, window_days=90):
-    """Pairs with near-identical amount, similar party name and similar invoice number."""
-    g = gl.copy()
-    g["_p"] = g["party"].map(norm_party)
-    g["_i"] = g["invoice_no"].map(norm_inv)
-    g["_bucket"] = (g["amount"] / 1000).round()  # blocking to keep it fast
+    """
+    Possible duplicates where the party name and/or invoice number were keyed differently
+    ("ABC Engineering Works" INV-1042 vs "A.B.C. Engg. Works" INV1042) for the same amount.
+
+    Scales to large GLs (about 200,000 lines in seconds) by blocking: only entries whose invoice
+    numbers share the same digits are compared (INV-1042, INV1042 and inv 01042 all -> 1042),
+    then amount within the tolerance, dates within the window, and text similarity are checked.
+    """
+    g = gl[gl["amount"] > 0].copy()
+    g["_d"] = g["invoice_no"].map(inv_digits)
+    g = g[g["_d"] != ""]
+    g = g[g.groupby("_d")["_d"].transform("size") >= 2]
+    if g.empty:
+        return pd.DataFrame()
+    g = g.sort_values(["_d", "amount"]).reset_index(drop=True)
+    key = g["_d"].to_numpy()
+    amt = g["amount"].to_numpy(dtype=float)
+    ts = g["posting_datetime"].to_numpy()
+    party = g["party"].astype(str).to_numpy()
+    inv = g["invoice_no"].astype(str).to_numpy()
+    tol = 1 + amount_tol_pct / 100
+    window = np.timedelta64(window_days, "D")
     pairs = []
-    for _, grp in g.groupby("_bucket"):
-        if len(grp) < 2:
-            continue
-        recs = grp.to_dict("records")
-        for i in range(len(recs)):
-            for j in range(i + 1, len(recs)):
-                a, b = recs[i], recs[j]
-                if a["party"] == b["party"] and a["invoice_no"] == b["invoice_no"]:
-                    continue  # exact duplicates reported separately
-                if abs(a["amount"] - b["amount"]) > abs(a["amount"]) * amount_tol_pct / 100:
-                    continue
-                if abs((a["posting_datetime"] - b["posting_datetime"]).days) > window_days:
-                    continue
-                ns = fuzz.token_set_ratio(a["_p"], b["_p"]) if a["_p"] and b["_p"] else 0
-                is_ = fuzz.ratio(a["_i"], b["_i"]) if a["_i"] and b["_i"] else 0
-                if ns >= name_threshold and is_ >= inv_threshold:
-                    pairs.append(dict(txn_a=a["txn_id"], date_a=a["posting_datetime"].date(), party_a=a["party"],
-                                      invoice_a=a["invoice_no"], txn_b=b["txn_id"], date_b=b["posting_datetime"].date(),
-                                      party_b=b["party"], invoice_b=b["invoice_no"], amount=a["amount"],
-                                      account=a["account_name"], name_similarity=ns, invoice_similarity=is_,
-                                      days_apart=abs((a["posting_datetime"] - b["posting_datetime"]).days)))
+    n = len(g)
+    for i in range(n):
+        for j in range(i + 1, min(n, i + 400)):
+            if key[j] != key[i] or amt[j] > amt[i] * tol:
+                break
+            if party[i] == party[j] and inv[i] == inv[j]:
+                continue  # exact duplicates are reported separately
+            if abs(ts[j] - ts[i]) > window:
+                continue
+            is_ = fuzz.ratio(norm_inv(inv[i]), norm_inv(inv[j]))
+            if is_ < inv_threshold:
+                continue
+            pa, pb = norm_party(party[i]), norm_party(party[j])
+            ns = fuzz.token_set_ratio(pa, pb) if pa and pb else 0
+            if ns < name_threshold:
+                continue
+            x, y = (g.iloc[i], g.iloc[j]) if ts[i] <= ts[j] else (g.iloc[j], g.iloc[i])
+            pairs.append(dict(txn_a=x["txn_id"], date_a=x["posting_datetime"].date(), party_a=x["party"],
+                              invoice_a=x["invoice_no"], txn_b=y["txn_id"], date_b=y["posting_datetime"].date(),
+                              party_b=y["party"], invoice_b=y["invoice_no"], amount=x["amount"],
+                              account=x["account_name"], name_similarity=ns, invoice_similarity=is_,
+                              days_apart=abs((x["posting_datetime"] - y["posting_datetime"]).days)))
     return pd.DataFrame(pairs).sort_values("amount", ascending=False) if pairs else pd.DataFrame()
 
 
