@@ -232,12 +232,19 @@ with st.sidebar:
             models = gem.list_models()
             st.session_state["_models"] = models
         if models:
-            pref = [m for m in models if "flash" in m and "lite" not in m and "image" not in m and "tts" not in m
-                    and "audio" not in m and "live" not in m]
-            default = ai_mod.DEFAULT_MODEL if ai_mod.DEFAULT_MODEL in models else (pref[-1] if pref else models[0])
-            st.session_state["model"] = st.selectbox("Model", models, index=models.index(st.session_state.get("model", default))
-                                                     if st.session_state.get("model", default) in models else models.index(default))
+            order = ai_mod.pick_models(models, secret("GEMINI_MODEL"))
+            text_models = order + [m for m in models if m not in order and ai_mod.is_text_model(m)]
+            cur = st.session_state.get("model")
+            if counter.get("switched_to") in text_models:  # an earlier call fell back to a working model
+                cur = counter.pop("switched_to")
+                st.session_state.pop("model_box", None)
+            if cur not in text_models:
+                cur = order[0]
+            st.session_state["model"] = st.selectbox("Model", text_models, index=text_models.index(cur), key="model_box",
+                                                     help="Chosen automatically (stable text models only). If a call "
+                                                          "fails, the app retries with the next model.")
             gem.model = st.session_state["model"]
+            gem.fallbacks = order
             st.success(f"Gemini connected · {gem.calls_left} AI calls left this session", icon="🟢")
         else:
             st.warning(f"Key not accepted: {gem.error or 'no models returned'}", icon="🟠")
